@@ -1,4 +1,74 @@
+import os  
 import sys
+
+try:
+    import imageio_ffmpeg
+    _ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    if _ffmpeg_exe and os.path.exists(_ffmpeg_exe):
+        _ffmpeg_dir = os.path.dirname(_ffmpeg_exe)
+        os.environ['PATH'] = _ffmpeg_dir + os.pathsep + os.environ.get('PATH', '')
+        os.environ['FFMPEG_BINARY'] = _ffmpeg_exe
+        os.environ['FFPROBE_BINARY'] = _ffmpeg_exe
+        
+        # 🔧 关键修复：如果 ffmpeg.exe 不存在，创建一个指向实际文件的副本
+        standard_ffmpeg_name = os.path.join(_ffmpeg_dir, 'ffmpeg.exe')
+        if not os.path.exists(standard_ffmpeg_name):
+            try:
+                import shutil
+                shutil.copy2(_ffmpeg_exe, standard_ffmpeg_name)
+                print(f"✅ 已创建 ffmpeg.exe: {standard_ffmpeg_name}")
+            except Exception as copy_err:
+                print(f"⚠️ 无法创建 ffmpeg.exe 副本: {copy_err}")
+                print(f"   将使用原始文件: {_ffmpeg_exe}")
+        
+        print(f"✅ 全局 ffmpeg 配置完成: {_ffmpeg_exe}")
+        
+        # 🔧 验证 ffmpeg 是否可用
+        import subprocess
+        try:
+            result = subprocess.run(
+                [_ffmpeg_exe, '-version'], 
+                capture_output=True, 
+                timeout=3, 
+                text=True
+            )
+            if result.returncode == 0:
+                print(f"✅ ffmpeg 验证成功")
+            else:
+                print(f"⚠️ ffmpeg 验证失败: 返回码 {result.returncode}")
+        except Exception as verify_err:
+            print(f"⚠️ ffmpeg 验证失败: {verify_err}")
+            
+except Exception as e:
+    print(f"⚠️ 全局 ffmpeg 配置失败: {e}")
+
+# ==================== 验证 pydub 是否能找到 ffmpeg ====================
+try:
+    from pydub import AudioSegment
+    from pydub.utils import which
+    
+    # 强制配置 pydub（使用原始文件路径）
+    if os.environ.get('FFMPEG_BINARY'):
+        ffmpeg_path = os.environ.get('FFMPEG_BINARY')
+        AudioSegment.converter = ffmpeg_path
+        AudioSegment.ffmpeg = ffmpeg_path
+        AudioSegment.ffprobe = ffmpeg_path
+        print(f"✅ pydub 已配置 ffmpeg: {ffmpeg_path}")
+    
+    # 测试 pydub 是否能找到 ffmpeg
+    found_ffmpeg = which("ffmpeg")
+    if found_ffmpeg:
+        print(f"✅ pydub 能找到 ffmpeg: {found_ffmpeg}")
+    else:
+        print(f"⚠️ pydub 的 which() 找不到 ffmpeg")
+        print(f"   但 AudioSegment.ffmpeg 已设置: {AudioSegment.ffmpeg}")
+        print(f"   如果仍然出错，请检查 PATH: {os.environ.get('PATH', '')[:200]}...")
+        
+except Exception as e:
+    print(f"⚠️ pydub 配置失败: {e}")
+    import traceback
+    traceback.print_exc()
+
 import uuid
 import signal
 import asyncio
@@ -10,6 +80,10 @@ from core.http_server import SimpleHttpServer
 from core.websocket_server import WebSocketServer
 from core.utils.util import check_ffmpeg_installed
 from core.utils.gc_manager import get_gc_manager
+
+
+
+
 
 TAG = __name__
 logger = setup_logging()

@@ -17,9 +17,22 @@ TAG = __name__
 async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
     # 当前片段是否有人说话
     have_voice = conn.vad.is_vad(conn, pcm_frame)
+    # 记录VAD人声状态变化，便于观察用户开始/结束说话的时刻
+    last_voice = getattr(conn, "_last_log_voice", None)
+    if have_voice != last_voice:
+        conn._last_log_voice = have_voice
+        cached_bytes = sum(len(f) for f in conn.asr_audio)
+        conn.logger.bind(tag=TAG).info(
+            f"[VAD] 人声状态变化: {'检测到人声' if have_voice else '静音'}"
+            f" | 已缓存PCM {len(conn.asr_audio)}帧/{cached_bytes}B"
+            f" | client_voice_stop={conn.client_voice_stop}"
+        )
     # 如果设备刚刚被唤醒，短暂忽略VAD检测
     if hasattr(conn, "just_woken_up") and conn.just_woken_up:
         have_voice = False
+        conn.logger.bind(tag=TAG).debug(
+            f"[VAD] 唤醒后缓冲期，忽略本次音频 {len(pcm_frame)}B"
+        )
         # 设置一个短暂延迟后恢复VAD检测
         if not hasattr(conn, "vad_resume_task") or conn.vad_resume_task.done():
             conn.vad_resume_task = asyncio.create_task(resume_vad_detection(conn))
@@ -35,15 +48,22 @@ async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
 
 
 async def resume_vad_detection(conn: "ConnectionHandler"):
-    # 等待2秒后恢复VAD检测
-    await asyncio.sleep(2)
+    # 等待短暂时间后恢复VAD检测。
+    # 注意：默认2秒是为"设备一唤醒就上传音频(含欢迎语回声)"的设备设计的；
+    # 本设备是播完欢迎语后才开始上传，2秒窗口会正好丢掉用户的开头语音，故缩短到0.5秒。
+    await asyncio.sleep(0.5)
     conn.just_woken_up = False
+    # 关键修复：重置VAD状态，清掉唤醒缓冲期间积累的client_voice_stop/残留音频，
+    # 否则缓冲期一结束残留的voice_stop会立刻触发ASR(缓存只有1帧)导致"音频过短"被丢弃
+    conn.reset_audio_states()
+    conn.logger.bind(tag=TAG).info("[VAD] 唤醒缓冲期结束，恢复语音检测(已重置VAD状态)")
 
 
 async def startToChat(conn: "ConnectionHandler", text):
     # 检查输入是否是JSON格式（包含说话人信息）
     speaker_name = None
     actual_text = text
+    conn.logger.bind(tag=TAG).info(f"[对话入口] startToChat 收到文本: {text}")
 
     try:
         # 尝试解析JSON格式的输入
@@ -95,6 +115,7 @@ async def startToChat(conn: "ConnectionHandler", text):
         return
 
     # 意图未被处理，继续常规聊天流程，使用实际文本内容
+    conn.logger.bind(tag=TAG).info(f"[对话入口] 送入LLM的文本: {actual_text}")
     await send_stt_message(conn, actual_text)
 
     # 准备开始新会话

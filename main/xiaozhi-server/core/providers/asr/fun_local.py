@@ -53,7 +53,7 @@ class ASRProvider(ASRProviderBase):
         
         self.interface_type = InterfaceType.LOCAL
         self.model_dir = config.get("model_dir")
-        self.output_dir = config.get("output_dir")  # 修正配置键名
+        self.output_dir = config.get("output_dir")
         self.language = config.get("language", "auto")
         self.delete_audio_file = delete_audio_file
 
@@ -81,6 +81,10 @@ class ASRProvider(ASRProviderBase):
 
                 # 语音识别 - 使用线程池避免阻塞事件循环
                 start_time = time.time()
+                logger.bind(tag=TAG).info(
+                    f"[FunASR输入] 送入模型音频: PCM {len(artifacts.pcm_bytes)}B "
+                    f"(≈{len(artifacts.pcm_bytes)/32000:.2f}s), language={self.language}"
+                )
                 result = await asyncio.to_thread(
                     self.model.generate,
                     input=artifacts.pcm_bytes,
@@ -89,9 +93,77 @@ class ASRProvider(ASRProviderBase):
                     use_itn=True,
                     batch_size_s=60,
                 )
-                text = lang_tag_filter(result[0]["text"])
+
+                # 🔧 修复：兼容不同的 FunASR 返回格式
+                try:
+                    # 调试输出（看到正确格式后可以删除这几行）
+                    logger.bind(tag=TAG).info(f"🐛 [调试] FunASR 返回类型: {type(result)}")
+    
+                    # 如果是列表，打印第一个元素的类型和内容
+                    if isinstance(result, list) and len(result) > 0:
+                        logger.bind(tag=TAG).info(f"🐛 [调试] 列表第一个元素类型: {type(result[0])}")
+                        logger.bind(tag=TAG).info(f"🐛 [调试] 列表第一个元素内容: {result[0]}")
+                        # 如果是字典，打印所有键
+                        if isinstance(result[0], dict):
+                            logger.bind(tag=TAG).info(f"🐛 [调试] 字典的所有键: {list(result[0].keys())}")
+                    else:
+                        # 不是列表，直接打印前200字符
+                        logger.bind(tag=TAG).info(f"🐛 [调试] 完整内容: {str(result)[:200]}")
+    
+                    raw_text = ""
+    
+                    # 情况1: 标准格式 [{"text": "..."}]
+                    if isinstance(result, list) and len(result) > 0:
+                        first_item = result[0]
+                        if isinstance(first_item, dict):
+                            raw_text = first_item.get("text", "")
+                            if not raw_text:
+                                # 尝试其他可能的键
+                                for key in ["sentence", "result", "transcript", "content"]:
+                                    if key in first_item:
+                                        raw_text = str(first_item[key])
+                                        logger.bind(tag=TAG).info(f"🐛 [调试] 从键 '{key}' 获取到文本")
+                                        break
+                        elif isinstance(first_item, str):
+                            # 可能是字符串列表 ["文本"]
+                            raw_text = first_item
+                        else:
+                            # 其他类型转字符串
+                            raw_text = str(first_item)
+    
+                    # 情况2: 直接返回字典 {"text": "..."}
+                    elif isinstance(result, dict):
+                        raw_text = result.get("text", "")
+                        if not raw_text:
+                            # 尝试其他可能的键
+                            for key in ["sentence", "result", "transcript", "content"]:
+                                if key in result:
+                                    raw_text = str(result[key])
+                                    logger.bind(tag=TAG).info(f"🐛 [调试] 从键 '{key}' 获取到文本")
+                                    break
+    
+                    # 情况3: 直接返回字符串
+                    elif isinstance(result, str):
+                        raw_text = result
+    
+                    # 情况4: 未知格式
+                    else:
+                        logger.bind(tag=TAG).warning(f"⚠️ 未知的 FunASR 返回格式: {type(result)}")
+                        raw_text = str(result)
+    
+                    # 过滤语言标签
+                    text = lang_tag_filter(raw_text)
+    
+                    logger.bind(tag=TAG).info(f"✅ 最终识别结果: [{text}]")
+    
+                except Exception as e:
+                    logger.bind(tag=TAG).error(f"❌ 解析 FunASR 结果失败: {e}", exc_info=True)
+                    # 发生异常时返回空字符串，避免崩溃
+                    text = ""
+
+                
                 logger.bind(tag=TAG).debug(
-                    f"语音识别耗时: {time.time() - start_time:.3f}s | 结果: {text['content']}"
+                    f"语音识别耗时: {time.time() - start_time:.3f}s | 结果: {text}"
                 )
 
                 return text, artifacts.file_path
@@ -106,8 +178,11 @@ class ASRProvider(ASRProviderBase):
                 logger.bind(tag=TAG).warning(
                     f"语音识别失败，正在重试（{retry_count}/{MAX_RETRIES}）: {e}"
                 )
-                time.sleep(RETRY_DELAY)
+                await asyncio.sleep(RETRY_DELAY)
 
             except Exception as e:
                 logger.bind(tag=TAG).error(f"语音识别失败: {e}", exc_info=True)
                 return "", None
+        
+        # while 循环结束，所有重试都失败
+        return "", None

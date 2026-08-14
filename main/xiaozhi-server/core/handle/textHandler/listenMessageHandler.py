@@ -1,4 +1,5 @@
 import time
+import json
 import uuid
 import asyncio
 from typing import Dict, Any, TYPE_CHECKING
@@ -27,6 +28,9 @@ class ListenTextMessageHandler(TextMessageHandler):
         return TextMessageType.LISTEN
 
     async def handle(self, conn: "ConnectionHandler", msg_json: Dict[str, Any]) -> None:
+        conn.logger.bind(tag=TAG).info(
+            f"[设备消息] 收到listen指令: {json.dumps(msg_json, ensure_ascii=False)}"
+        )
         if "mode" in msg_json:
             conn.client_listen_mode = msg_json["mode"]
             conn.logger.bind(tag=TAG).debug(
@@ -105,11 +109,17 @@ class ListenTextMessageHandler(TextMessageHandler):
                     conn.client_is_speaking = False
                 elif is_wakeup_words:
                     conn.just_woken_up = True
+                    conn.logger.bind(tag=TAG).info(
+                        f"[唤醒词] 命中配置唤醒词: {filtered_text}, 进入唤醒回复(2秒内忽略VAD)"
+                    )
                     # 上报纯文字数据（复用ASR上报功能，但不提供音频数据）
                     enqueue_asr_report(conn, "嘿，你好呀", [])
                     await startToChat(conn, "嘿，你好呀")
                 else:
                     conn.just_woken_up = True
+                    conn.logger.bind(tag=TAG).info(
+                        f"[唤醒词] 未命中配置唤醒词({filtered_text}), 按普通对话发给LLM!"
+                    )
                     # 上报纯文字数据（复用ASR上报功能，但不提供音频数据）
                     enqueue_asr_report(conn, original_text, [])
                     # 否则需要LLM对文字内容进行答复

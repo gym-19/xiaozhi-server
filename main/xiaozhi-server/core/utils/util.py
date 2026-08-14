@@ -157,65 +157,50 @@ def parse_string_to_list(value, separator=";"):
 def check_ffmpeg_installed() -> bool:
     """
     检查当前环境中是否已正确安装并可执行 ffmpeg。
-
-    Returns:
-        bool: 如果 ffmpeg 正常可用，返回 True；否则抛出 ValueError 异常。
-
-    Raises:
-        ValueError: 当检测到 ffmpeg 未安装或依赖缺失时，抛出详细的提示信息。
+    优先使用 imageio-ffmpeg 提供的 ffmpeg，其次尝试系统 ffmpeg。
     """
+    ffmpeg_paths = []
+    
+    # 1. 优先尝试 imageio-ffmpeg 提供的 ffmpeg
     try:
-        # 尝试执行 ffmpeg 命令
-        result = subprocess.run(
-            ["ffmpeg", "-version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,  # 非零退出码会触发 CalledProcessError
-        )
-
-        output = (result.stdout + result.stderr).lower()
-        if "ffmpeg version" in output:
-            return True
-
-        # 如果未检测到版本信息，也视为异常情况
-        raise ValueError("未检测到有效的 ffmpeg 版本输出。")
-
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        # 提取错误输出
-        stderr_output = ""
-        if isinstance(e, subprocess.CalledProcessError):
-            stderr_output = (e.stderr or "").strip()
-        else:
-            stderr_output = str(e).strip()
-
-        # 构建基础错误提示
-        error_msg = [
-            "❌ 检测到 ffmpeg 无法正常运行。\n",
-            "建议您：",
-            "1. 确认已正确激活 conda 环境；",
-            "2. 查阅项目安装文档，了解如何在 conda 环境中安装 ffmpeg。\n",
-        ]
-
-        # 🎯 针对具体错误信息提供额外提示
-        if "libiconv.so.2" in stderr_output:
-            error_msg.append("⚠️ 发现缺少依赖库：libiconv.so.2")
-            error_msg.append("解决方法：在当前 conda 环境中执行：")
-            error_msg.append("   conda install -c conda-forge libiconv\n")
-        elif (
-            "no such file or directory" in stderr_output
-            and "ffmpeg" in stderr_output.lower()
-        ):
-            error_msg.append("⚠️ 系统未找到 ffmpeg 可执行文件。")
-            error_msg.append("解决方法：在当前 conda 环境中执行：")
-            error_msg.append("   conda install -c conda-forge ffmpeg\n")
-        else:
-            error_msg.append("错误详情：")
-            error_msg.append(stderr_output or "未知错误。")
-
-        # 抛出详细异常信息
-        raise ValueError("\n".join(error_msg)) from e
-
+        import imageio_ffmpeg
+        img_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        if img_ffmpeg and os.path.exists(img_ffmpeg):
+            ffmpeg_paths.append(img_ffmpeg)
+    except Exception:
+        pass
+    
+    # 2. 添加系统 PATH 中的 ffmpeg
+    ffmpeg_paths.append("ffmpeg")
+    
+    for ffmpeg_cmd in ffmpeg_paths:
+        try:
+            result = subprocess.run(
+                [ffmpeg_cmd, "-version"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            output = (result.stdout + result.stderr).lower()
+            if "ffmpeg version" in output:
+                # 如果用的是 imageio-ffmpeg 的路径，设置环境变量供后续使用
+                if ffmpeg_cmd != "ffmpeg":
+                    os.environ['FFMPEG_BINARY'] = ffmpeg_cmd
+                return True
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            continue
+    
+    # 所有尝试都失败，抛出异常
+    error_msg = [
+        "❌ 检测到 ffmpeg 无法正常运行。\n",
+        "建议您：",
+        "1. 确认已正确激活 conda 环境；",
+        "2. 查阅项目安装文档，了解如何在 conda 环境中安装 ffmpeg。\n",
+        "错误详情：",
+        "未找到可用的 ffmpeg 可执行文件。"
+    ]
+    raise ValueError("\n".join(error_msg))
 
 def extract_json_from_string(input_string):
     """提取字符串中的 JSON 部分"""
@@ -227,23 +212,54 @@ def extract_json_from_string(input_string):
 
 
 def audio_to_data_stream(
-    audio_file_path, is_opus=True, callback: Callable[[Any], Any] = None, sample_rate=16000, opus_encoder=None
+    audio_path, is_opus, callback: Callable[[Any], Any], sample_rate=16000, opus_encoder=None
 ) -> None:
-    # 获取文件后缀名
-    file_type = os.path.splitext(audio_file_path)[1]
-    if file_type:
-        file_type = file_type.lstrip(".")
-    # 读取音频文件，-nostdin 参数：不要从标准输入读取数据，否则FFmpeg会阻塞
-    audio = AudioSegment.from_file(
-        audio_file_path, format=file_type, parameters=["-nostdin"]
-    )
-
-    # 转换为单声道/指定采样率/16位小端编码（确保与编码器匹配）
-    audio = audio.set_channels(1).set_frame_rate(sample_rate).set_sample_width(2)
-
-    # 获取原始PCM数据（16位小端）
-    raw_data = audio.raw_data
-    pcm_to_data_stream(raw_data, is_opus, callback, sample_rate, opus_encoder)
+    """
+    用音频文件路径转为opus/pcm数据，支持wav、mp3、ogg
+    """
+    import subprocess
+    from loguru import logger
+    
+    TAG = "UTIL"
+    
+    # 获取 ffmpeg 路径
+    ffmpeg_path = os.environ.get('FFMPEG_BINARY')
+    if not ffmpeg_path or not os.path.exists(ffmpeg_path):
+        raise FileNotFoundError(f"找不到 ffmpeg: {ffmpeg_path}")
+    
+    logger.bind(tag=TAG).info(f"📁 从文件转换音频: {audio_path}")
+    
+    try:
+        # 直接用 ffmpeg 转换文件
+        ffmpeg_cmd = [
+            ffmpeg_path,
+            '-i', audio_path,
+            '-f', 's16le',
+            '-acodec', 'pcm_s16le',
+            '-ar', str(sample_rate),
+            '-ac', '1',
+            'pipe:1'
+        ]
+        
+        process = subprocess.Popen(
+            ffmpeg_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+        
+        pcm_data, stderr = process.communicate(timeout=30)
+        
+        if process.returncode != 0:
+            error_msg = stderr.decode('utf-8', errors='ignore')
+            raise Exception(f"ffmpeg 转换失败: {error_msg}")
+        
+        logger.bind(tag=TAG).info(f"✅ PCM 数据已提取: {len(pcm_data)} 字节")
+        
+        pcm_to_data_stream(pcm_data, is_opus, callback, sample_rate, opus_encoder)
+        
+    except Exception as e:
+        logger.bind(tag=TAG).error(f"❌ 音频转换失败: {e}")
+        raise
 
 
 async def audio_to_data(
@@ -334,13 +350,78 @@ def audio_bytes_to_data_stream(
         # 直接用p3解码
         return p3.decode_opus_from_bytes_stream(audio_bytes, callback)
     else:
-        # 其他格式用pydub
-        audio = AudioSegment.from_file(
-            BytesIO(audio_bytes), format=file_type, parameters=["-nostdin"]
-        )
-        audio = audio.set_channels(1).set_frame_rate(sample_rate).set_sample_width(2)
-        raw_data = audio.raw_data
-        pcm_to_data_stream(raw_data, is_opus, callback, sample_rate, opus_encoder)
+        # 🔥 终极方案：绕过 pydub，直接用 ffmpeg 转换
+        import subprocess
+        import tempfile
+        from loguru import logger
+        
+        TAG = "UTIL"
+        
+        # 获取 ffmpeg 路径
+        ffmpeg_path = os.environ.get('FFMPEG_BINARY')
+        if not ffmpeg_path or not os.path.exists(ffmpeg_path):
+            logger.bind(tag=TAG).error(f"❌ FFMPEG_BINARY 未设置: {ffmpeg_path}")
+            raise FileNotFoundError(f"找不到 ffmpeg")
+        
+        logger.bind(tag=TAG).info(f"✅ 使用 ffmpeg: {ffmpeg_path}")
+        logger.bind(tag=TAG).info(f"📥 解码音频: {len(audio_bytes)} 字节, 格式={file_type}")
+        
+        try:
+            # 方案1：使用管道（stdin/stdout），无需临时文件
+            ffmpeg_cmd = [
+                ffmpeg_path,
+                '-f', file_type,          # 输入格式
+                '-i', 'pipe:0',           # 从 stdin 读取
+                '-f', 's16le',            # 输出格式：16位小端PCM
+                '-acodec', 'pcm_s16le',   # 音频编码器
+                '-ar', str(sample_rate),  # 采样率
+                '-ac', '1',               # 单声道
+                'pipe:1'                  # 输出到 stdout
+            ]
+            
+            logger.bind(tag=TAG).debug(f"🔧 ffmpeg 命令: {' '.join(ffmpeg_cmd)}")
+            
+            # 调用 ffmpeg（使用管道传输数据）
+            process = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            
+            # 发送音频数据到 stdin，并获取 PCM 输出
+            pcm_data, stderr = process.communicate(input=audio_bytes, timeout=30)
+            
+            if process.returncode != 0:
+                error_msg = stderr.decode('utf-8', errors='ignore')
+                logger.bind(tag=TAG).error(f"❌ ffmpeg 转换失败: {error_msg}")
+                raise Exception(f"ffmpeg 返回错误: {error_msg}")
+            
+            logger.bind(tag=TAG).info(f"✅ PCM 数据已提取: {len(pcm_data)} 字节")
+            
+            # 流式输出
+            pcm_to_data_stream(pcm_data, is_opus, callback, sample_rate, opus_encoder)
+            
+            logger.bind(tag=TAG).info(f"✅ 音频流转换完成")
+            
+        except subprocess.TimeoutExpired:
+            logger.bind(tag=TAG).error(f"❌ ffmpeg 转换超时")
+            raise
+        except FileNotFoundError as e:
+            logger.bind(tag=TAG).error(f"❌ ffmpeg 可执行文件未找到: {e}")
+            logger.bind(tag=TAG).error(f"💡 FFMPEG_BINARY = {ffmpeg_path}")
+            raise
+        except Exception as e:
+            logger.bind(tag=TAG).error(f"❌ 音频转换失败: {e}")
+            import traceback
+            logger.bind(tag=TAG).error(traceback.format_exc())
+            raise
+
+        
+        
+
+
+
 
 
 def pcm_to_data_stream(raw_data, is_opus=True, callback: Callable[[Any], Any] = None, sample_rate=16000, opus_encoder=None):

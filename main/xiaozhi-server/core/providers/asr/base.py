@@ -63,22 +63,11 @@ class ASRProviderBase(ABC):
             # 手动模式：缓存音频用于ASR识别
             conn.asr_audio.append(pcm_frame)
         else:
-            # 自动/实时模式：使用VAD检测
+            # 自动/实时模式：设备端自己做VAD并发送整段录音，
+            # 服务端只累积音频，由设备audio_end(0字节帧)触发整体识别。
+            # 不做服务端SileroVAD裁剪/切句，避免把一段录音切碎导致"录不全"。
             conn.asr_audio.append(pcm_frame)
-
-            # 如果没有语音，且之前也没有声音，缓存部分音频
-            if not audio_have_voice and not conn.client_have_voice:
-                conn.asr_audio = conn.asr_audio[-10:]
-                return
-
-            # 自动模式下通过VAD检测到语音停止时触发识别
-            if conn.asr.interface_type != InterfaceType.STREAM and conn.client_voice_stop:
-                # 直接使用asr_audio中的PCM数据
-                pcm_bytes = b"".join(conn.asr_audio)
-                # 检查是否有足够的音频数据（每帧1920字节，15帧约28800字节）
-                if len(pcm_bytes) > 1920 * 15:
-                    await self.handle_voice_stop(conn, [pcm_bytes])
-                conn.reset_audio_states()
+            return
 
     # 处理语音停止
     async def handle_voice_stop(self, conn: "ConnectionHandler", asr_audio_task: List[bytes]):
@@ -89,6 +78,10 @@ class ASRProviderBase(ABC):
             # 数据已经是PCM直接使用
             pcm_data = asr_audio_task
             combined_pcm_data = b"".join(pcm_data)
+            logger.bind(tag=TAG).info(
+                f"[ASR] 开始语音识别 | PCM总字节={len(combined_pcm_data)} "
+                f"(≈{len(combined_pcm_data)/1920:.0f}帧/≈{len(combined_pcm_data)/32000:.2f}s)"
+            )
 
             # 预先准备WAV数据
             wav_data = None
@@ -164,10 +157,18 @@ class ASRProviderBase(ABC):
             self.stop_ws_connection()
 
             if text_len > 0:
+                logger.bind(tag=TAG).info(
+                    f"[ASR完成] 识别成功, text_len={text_len}, 送入对话: {enhanced_text}"
+                )
                 audio_snapshot = asr_audio_task.copy()
                 enqueue_asr_report(conn, enhanced_text, audio_snapshot)
                 # 使用自定义模块进行上报
                 await startToChat(conn, enhanced_text)
+            else:
+                logger.bind(tag=TAG).warning(
+                    f"[ASR完成] 识别文本为空/过短(text_len={text_len}), 不进入对话。"
+                    f"原始识别={raw_text}, 送入下游={enhanced_text}"
+                )
         except Exception as e:
             logger.bind(tag=TAG).error(f"处理语音停止失败: {e}")
             import traceback

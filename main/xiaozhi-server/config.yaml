@@ -105,6 +105,7 @@ module_test:
 
 # 唤醒词，用于识别唤醒词还是讲话内容
 wakeup_words:
+  - "小智"
   - "你好小智"
   - "嘿你好呀"
   - "你好小志"
@@ -362,7 +363,8 @@ ASR:
     output_dir: tmp/
     # 识别语种：auto 自动检测；如需限制只识别中文可设为 zh，避免中文短句误判为韩文等。
     # SenseVoice 支持 zh、en、ja、ko、yue 等语种标记。
-    language: auto
+    # 已实测：auto 会把本设备弱信号幻觉成 en/yue/ja；强制 zh 后仅剩中文候选，短句识别明显稳定。
+    language: zh
   FunASRServer:
     # 独立部署FunASR，使用FunASR的API服务，只需要五句话
     # 第一句：mkdir -p ./funasr-runtime-resources/models

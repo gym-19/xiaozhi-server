@@ -363,9 +363,19 @@ class ConnectionHandler:
         # 不需要绑定，继续处理消息
 
         if isinstance(message, str):
+            self.logger.bind(tag=TAG).info(f"[收到文本消息] {message}")
             await handleTextMessage(self, message)
         elif isinstance(message, bytes):
             if self.vad is None or self.asr is None:
+                self.logger.bind(tag=TAG).warning(
+                    f"[音频链路] VAD/ASR尚未初始化完成，丢弃音频包 {len(message)}B"
+                )
+                return
+
+            # 设备发来的0字节包 = 录音结束信号(用户说完话后停止录音)。
+            # 此时可能没有足够的尾部静音让VAD触发voice_stop，直接冲刷缓冲音频触发ASR
+            if len(message) == 0:
+                await self._flush_audio_on_stop()
                 return
 
             # 处理来自MQTT网关的音频包
@@ -375,9 +385,101 @@ class ConnectionHandler:
                     return
 
             # 入口处直接解码PCM，避免VAD和ASR重复解码
+            self._audio_rx_count = getattr(self, "_audio_rx_count", 0) + 1
             pcm_frame = self._decode_opus_packet(message)
             if pcm_frame:
                 self.asr_audio_queue.put(pcm_frame)
+                # 诊断用：把收到的PCM攒够约2秒保存成WAV，便于确认设备到底发的是什么声音
+                self._diag_audio = getattr(self, "_diag_audio", bytearray())
+                self._diag_audio.extend(pcm_frame)
+                if len(self._diag_audio) >= 1920 * 30:
+                    self._dump_diag_audio()
+                # 周期性心跳日志(每30包约2秒)，确认音频持续到达
+                if self._audio_rx_count % 30 == 0:
+                    self.logger.bind(tag=TAG).info(
+                        f"[音频链路] 已连续接收 {self._audio_rx_count} 个音频包 | "
+                        f"当前Opus {len(message)}B -> PCM {len(pcm_frame)}B | "
+                        f"队列深度 {self.asr_audio_queue.qsize()}"
+                    )
+            else:
+                self.logger.bind(tag=TAG).error(
+                    f"[音频链路] Opus解码失败，丢弃音频包({len(message)}B)"
+                )
+
+    def _dump_diag_audio(self):
+        """诊断用：把接收到的PCM保存为WAV文件(最多8段，用于人工听音确认设备实际发送的音频)"""
+        try:
+            import wave
+            idx = getattr(self, "_diag_idx", 0) + 1
+            self._diag_idx = idx
+            if idx > 8:
+                self._diag_audio.clear()
+                return
+            data = bytes(self._diag_audio)
+            path = f"tmp/diag_audio_{idx}.wav"
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(data)
+            self.logger.bind(tag=TAG).info(
+                f"[诊断] 已保存接收到的音频段 #{idx}: {len(data)}B(≈{len(data)/32000:.2f}s) -> {path}"
+            )
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"[诊断] 保存音频失败: {e}")
+        finally:
+            self._diag_audio.clear()
+
+    async def _flush_audio_on_stop(self):
+        """处理设备发来的0字节录音结束信号：把已缓冲的音频直接触发ASR。
+
+        这样用户说完话立刻停止录音也能识别，不必刻意停留等VAD判定200ms静音。
+        """
+        try:
+            # 唤醒缓冲期内不发（避免把欢迎语回声当语音识别）
+            if getattr(self, "just_woken_up", False):
+                self.logger.bind(tag=TAG).debug("[录音结束] 唤醒缓冲期内，忽略结束信号")
+                return
+            if self.asr is None:
+                return
+            asr_audio = getattr(self, "asr_audio", [])
+            if not asr_audio:
+                return
+            pcm_bytes = b"".join(asr_audio)
+            if len(pcm_bytes) < 1920 * 3:  # 少于3帧(0.18s)不值得识别
+                self.reset_audio_states()
+                return
+            task = asr_audio.copy()
+            self.reset_audio_states()
+            self.logger.bind(tag=TAG).info(
+                f"[录音结束] 收到设备停止信号, 缓冲 {len(task)}帧/{len(pcm_bytes)}B(≈{len(pcm_bytes)/32000:.2f}s), 触发识别"
+            )
+            # 诊断用：把恰好喂给ASR的完整缓冲保存成WAV，用于核对识别不准的根因
+            self._save_turn_audio(task)
+            await self.asr.handle_voice_stop(self, task)
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"[录音结束] 处理停止信号失败: {e}")
+
+    def _save_turn_audio(self, pcm_frames):
+        """诊断用：把本轮触发ASR的完整PCM缓冲存成WAV(最多保存20段)"""
+        try:
+            import wave
+            idx = getattr(self, "_turn_audio_idx", 0) + 1
+            self._turn_audio_idx = idx
+            if idx > 20:
+                return
+            data = b"".join(pcm_frames)
+            path = f"tmp/turn_audio_{idx}.wav"
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(data)
+            self.logger.bind(tag=TAG).info(
+                f"[诊断] 已保存本轮ASR音频 #{idx}: {len(data)}B(≈{len(data)/32000:.2f}s) -> {path}"
+            )
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"[诊断] 保存本轮ASR音频失败: {e}")
 
     async def _process_mqtt_audio_message(self, message):
         """
@@ -538,19 +640,25 @@ class ConnectionHandler:
         """
         try:
             if not opus_packet or len(opus_packet) == 0:
+                self.logger.bind(tag=TAG).warning("[音频链路] 收到空的音频包")
                 return None
 
             self._init_connection_state(self)
             pcm_frame = self._connection_opus_decoder.decode(opus_packet, 960)
             return pcm_frame
         except Exception as e:
-            self.logger.bind(tag=TAG).debug(f"Opus解码失败: {e}")
+            self.logger.bind(tag=TAG).error(
+                f"[音频链路] Opus解码失败, 包大小={len(opus_packet)}B, 错误: {e}"
+            )
             return None
 
     def _init_connection_state(self, conn):
         """为连接初始化独立的Opus解码器"""
         if not hasattr(conn, "_connection_opus_decoder"):
             conn._connection_opus_decoder = opuslib_next.Decoder(16000, 1)
+            self.logger.bind(tag=TAG).info(
+                "[音频链路] 初始化Opus解码器: 输出16kHz单声道, 每次解码960采样(60ms)"
+            )
 
     async def handle_restart(self, message):
         """处理服务器重启请求"""
